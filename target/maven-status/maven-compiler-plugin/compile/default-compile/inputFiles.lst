@@ -1,0 +1,4 @@
+/opt/crushftp-vulnerable/src/main/java/com/crushftp/vulnerable/FunctionServlet.java
+/opt/crushftp-vulnerable/src/main/java/com/crushftp/vulnerable/UserDatabase.java
+/opt/crushftp-vulnerable/src/main/java/com/crushftp/vulnerable/SessionManager.java
+/opt/crushftp-vulnerable/src/main/java/com/crushftp/vulnerable/AuthenticationServlet.java

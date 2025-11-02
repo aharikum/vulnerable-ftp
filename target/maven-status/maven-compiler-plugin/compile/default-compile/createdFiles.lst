@@ -1,0 +1,6 @@
+com/crushftp/vulnerable/FunctionServlet.class
+com/crushftp/vulnerable/UserDatabase$User.class
+com/crushftp/vulnerable/SessionManager.class
+com/crushftp/vulnerable/UserDatabase.class
+com/crushftp/vulnerable/SessionManager$UserSession.class
+com/crushftp/vulnerable/AuthenticationServlet.class
