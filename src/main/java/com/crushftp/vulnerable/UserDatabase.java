@@ -29,6 +29,9 @@ public class UserDatabase {
         return users.containsKey(username);
     }
     
+    public static java.util.List<String> getAllUsernames() {
+        return new java.util.ArrayList<>(users.keySet());
+    }
     private static String hashPassword(String password) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");

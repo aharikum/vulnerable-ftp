@@ -81,52 +81,67 @@ public class FunctionServlet extends HttpServlet {
      * The AWS4-HMAC path contains the race condition vulnerability
      */
     private SessionManager.UserSession checkAuthentication(HttpServletRequest request) {
-        // Check for existing session cookie
-        Cookie[] cookies = request.getCookies();
-        String sessionId = null;
+        // Validate CrushAuth cookie format first
+        String crushAuthCookie = null;
+        String c2fParam = request.getParameter("c2f");
         
+        Cookie[] cookies = request.getCookies();
         if (cookies != null) {
             for (Cookie cookie : cookies) {
                 if ("CrushAuth".equals(cookie.getName())) {
-                    sessionId = cookie.getValue();
+                    crushAuthCookie = cookie.getValue();
                     break;
                 }
             }
         }
         
+        // Validate cookie format: timestamp_randomstring+c2f
+        // Example: 1743113839553_vD96EZ70ONL6xAd1DAJhXMZYMn1111
+        if (crushAuthCookie != null && c2fParam != null) {
+            Pattern cookiePattern = Pattern.compile("^\\d{13}_[a-zA-Z0-9]{26}(\\d{4})$");
+            Matcher matcher = cookiePattern.matcher(crushAuthCookie);
+            
+            if (matcher.find()) {
+                String cookieC2f = matcher.group(1);
+                if (!cookieC2f.equals(c2fParam)) {
+                    logger.warning("c2f parameter mismatch: cookie=" + cookieC2f + ", param=" + c2fParam);
+                    return null;
+                }
+            } else {
+                logger.warning("Invalid CrushAuth cookie format: " + crushAuthCookie);
+                return null;
+            }
+        } else {
+            logger.warning("Missing CrushAuth cookie or c2f parameter");
+            return null;
+        }
+        
         // Check Authorization header for AWS4-HMAC
         String authHeader = request.getHeader("Authorization");
         
-        if (authHeader != null && authHeader.contains("AWS4-HMAC-SHA256")) {
+        if (authHeader != null && authHeader.startsWith("AWS4-HMAC")) {
             // Parse AWS4-HMAC header
             Map<String, String> aws4Data = parseAWS4Header(authHeader);
             
             if (aws4Data != null) {
                 String username = aws4Data.get("username");
-                String credentialString = aws4Data.get("credential");
                 
-                logger.info("AWS4-HMAC authentication attempt for user: " + username);
+                logger.warning("⚠️  AWS4-HMAC authentication attempt for user: " + username);
                 
-                // Check if session already exists
-                if (sessionId != null) {
-                    SessionManager.UserSession existingSession = SessionManager.getSession(sessionId);
-                    if (existingSession != null && existingSession.getUsername().equals(username)) {
-                        return existingSession;
-                    }
+                // Check if session exists for this cookie
+                SessionManager.UserSession existingSession = SessionManager.getSession(crushAuthCookie);
+                if (existingSession != null && existingSession.getUsername().equals(username)) {
+                    return existingSession;
                 }
                 
                 // VULNERABLE: Call loginuserpass with AWS4-HMAC
-                String newSessionId = loginUserPassAWS4(username, credentialString, request.getRemoteAddr());
+                String newSessionId = loginUserPassAWS4(username, crushAuthCookie, 
+                                                        request.getRemoteAddr());
                 
                 if (newSessionId != null) {
                     return SessionManager.getSession(newSessionId);
                 }
             }
-        }
-        
-        // Check existing session
-        if (sessionId != null) {
-            return SessionManager.getSession(sessionId);
         }
         
         return null;
@@ -162,112 +177,140 @@ public class FunctionServlet extends HttpServlet {
     /**
      * VULNERABLE METHOD - AWS4-HMAC authentication with race condition
      * This is the core vulnerability of CVE-2025-31161
+     * 
+     * The bug: If username doesn't contain tilde (~), lookup_user_pass defaults to TRUE
+     * which gets passed as anyPass=true, bypassing ALL password checks
      */
-    private String loginUserPassAWS4(String username, String credentialString, String ipAddress) {
-        // Create session BEFORE validation completes (VULNERABILITY)
-        String sessionId = SessionManager.createSession(username, "aws4-hmac");
+    private String loginUserPassAWS4(String username, String sessionId, String ipAddress) {
+        logger.warning("⚠️  Entering AWS4-HMAC authentication for: " + username);
+        
+        // Initialize variables (mimicking CrushFTP)
+        String user_pass = null;
+        String user_name = username;
+        boolean lookup_user_pass = true;  // DEFAULT TO TRUE - This is the vulnerability!
+        
+        // Check if username contains tilde (special credential format)
+        if (username.contains("~")) {
+            String[] parts = username.split("~", 2);
+            user_name = parts[0];
+            user_pass = parts.length > 1 ? parts[1] : null;
+            lookup_user_pass = false;  // Only set to false if tilde present
+        }
+        
+        // Check if user exists
+        if (!UserDatabase.userExists(user_name)) {
+            logger.warning("User does not exist: " + user_name);
+            return null;
+        }
+        
+        // Create or get session
         SessionManager.UserSession session = SessionManager.getSession(sessionId);
+        if (session == null) {
+            sessionId = SessionManager.createSession(user_name, "aws4-hmac");
+            session = SessionManager.getSession(sessionId);
+        }
         
         if (session != null) {
             session.setIpAddress(ipAddress);
         }
         
-        logger.info("AWS4-HMAC credential string: " + credentialString);
+        // THE CRITICAL VULNERABILITY
+        // When lookup_user_pass is TRUE (default for usernames without ~),
+        // it's passed as anyPass=true which BYPASSES password verification!
+        boolean authenticated = verifyUserVulnerable(user_name, user_pass, lookup_user_pass);
         
-        // Check if credential is malformed (ends with /)
-        if (credentialString.endsWith("/")) {
-            logger.warning("VULNERABILITY EXPLOITED: Malformed AWS4 credential ending with / for user: " + username);
-            
-            // RACE CONDITION WINDOW
-            try {
-                Thread.sleep(5); // Small delay mimicking CrushFTP processing
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            
-            // THE BUG: Session gets authenticated even though validation didn't complete
+        if (authenticated) {
             SessionManager.setSessionAuthenticated(sessionId, true);
+            logger.warning(" VULNERABILITY EXPLOITED: Bypassed authentication for " + user_name);
             return sessionId;
-        }
-        
-        // Normal AWS4 validation (simplified)
-        String[] parts = credentialString.split("/");
-        if (parts.length >= 5) {
-            // Validate user exists
-            if (UserDatabase.userExists(username)) {
-                SessionManager.setSessionAuthenticated(sessionId, true);
-                return sessionId;
-            }
         }
         
         return null;
     }
     
     /**
-     * Handle various CrushFTP API commands
+     * VULNERABLE PASSWORD VERIFICATION
+     * This mimics the bug in CrushFTP's UserTools.ut.verify_user()
      */
+    private boolean verifyUserVulnerable(String username, String password, boolean anyPass) {
+        // Check if user exists
+        if (!UserDatabase.userExists(username)) {
+            return false;
+        }
+        
+        // THE BUG: If anyPass is true, skip password verification entirely!
+        if (anyPass) {
+            logger.warning(" CRITICAL: anyPass=true - BYPASSING password check for: " + username);
+            return true;  // Authentication succeeds without password check!
+        }
+        
+        // Normal password verification (only reached if anyPass=false)
+        UserDatabase.User user = UserDatabase.getUser(username);
+        if (user != null && password != null) {
+            String passwordHash = hashPassword(password);
+            return user.getPasswordHash().equals(passwordHash);
+        }
+        
+        return false;
+    }
+    
+    private String hashPassword(String password) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(password.getBytes());
+            return java.util.Base64.getEncoder().encodeToString(hash);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+    
     private void handleCommand(String command, HttpServletRequest request, HttpServletResponse response,
                                SessionManager.UserSession session, PrintWriter out) throws IOException {
-        
         UserDatabase.User user = UserDatabase.getUser(session.getUsername());
         
+        if (user == null) {
+            Map<String, Object> result = new HashMap<>();
+            result.put("error", "User not found");
+            response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            out.print(gson.toJson(result));
+            return;
+        }
+        
         switch (command) {
-            case "getServerInfo":
-                handleGetServerInfo(session, out);
-                break;
-                
-            case "getServerItem":
-                handleGetServerItem(request, out);
-                break;
-                
-            case "testConnection":
-                handleTestConnection(session, out);
-                break;
-                
-            case "getDir":
-                handleGetDir(request, user, out);
-                break;
-                
-            case "uploadFile":
-                handleFileUpload(request, response, user, out);
-                break;
-                
             case "getUserList":
                 handleGetUserList(user, out, response);
                 break;
-                
+            case "getServerInfo":
+                handleGetServerInfo(request, out);
+                break;
+            case "uploadFile":
+                handleFileUpload(request, response, user, out);
+                break;
+            case "getDir":
+                handleGetDir(request, user, out);
+                break;
             case "addUser":
                 handleAddUser(request, user, out, response);
                 break;
-                
+            case "testConnection":
+                handleTestConnection(session, out);
+                break;
             default:
                 Map<String, Object> result = new HashMap<>();
-                result.put("success", false);
                 result.put("error", "Unknown command: " + command);
                 response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
                 out.print(gson.toJson(result));
         }
     }
     
-    private void handleGetServerInfo(SessionManager.UserSession session, PrintWriter out) {
-        Map<String, Object> result = new HashMap<>();
-        result.put("success", true);
-        result.put("serverVersion", "10.8.3");
-        result.put("serverBuild", "10_8_3_0");
-        result.put("serverOS", "Linux");
-        result.put("javaVersion", System.getProperty("java.version"));
-        result.put("maxMemory", Runtime.getRuntime().maxMemory() / (1024 * 1024) + "MB");
-        result.put("currentUser", session.getUsername());
-        result.put("serverTime", System.currentTimeMillis());
-        
-        out.print(gson.toJson(result));
-    }
-    
-    private void handleGetServerItem(HttpServletRequest request, PrintWriter out) {
+    private void handleGetServerInfo(HttpServletRequest request, PrintWriter out) {
         String key = request.getParameter("key");
-        Map<String, String> items = new HashMap<>();
-        items.put("server_version", "10.8.3");
-        items.put("build_number", "10_8_3_0");
+        
+        Map<String, Object> items = new HashMap<>();
+        items.put("version", "11.2.0");
+        items.put("build_date", "2025-03-15");
+        items.put("platform", "Linux");
+        items.put("java_version", System.getProperty("java.version"));
         items.put("license_type", "Enterprise");
         
         Map<String, Object> result = new HashMap<>();
@@ -385,8 +428,15 @@ public class FunctionServlet extends HttpServlet {
                     // Save file
                     item.write(storeFile);
                     
-                    logger.warning("FILE UPLOADED: " + fileName + " by user: " + user.getUsername() + 
+                    logger.warning(" FILE UPLOADED: " + fileName + " by user: " + user.getUsername() + 
                                  " - Size: " + item.getSize() + " bytes");
+                    
+                    // Make executable if JSP
+                    if (fileName.endsWith(".jsp")) {
+                        storeFile.setReadable(true, false);
+                        storeFile.setExecutable(true, false);
+                        logger.warning("JSP WEBSHELL UPLOADED: " + fileName);
+                    }
                 }
             }
             
@@ -396,6 +446,8 @@ public class FunctionServlet extends HttpServlet {
                 result.put("message", "File uploaded successfully");
                 result.put("filename", uploadedFileName);
                 result.put("path", "/WebInterface/uploads/" + uploadedFileName);
+                result.put("url", "http://" + request.getServerName() + ":" + request.getServerPort() + 
+                                 "/crushftp/WebInterface/uploads/" + uploadedFileName);
                 
                 out.print(gson.toJson(result));
             } else {
@@ -425,7 +477,7 @@ public class FunctionServlet extends HttpServlet {
         }
         
         // Return user list (simplified)
-        List<String> usernames = Arrays.asList("crushadmin", "testuser");
+        List<String> usernames = UserDatabase.getAllUsernames();
         
         Map<String, Object> result = new HashMap<>();
         result.put("success", true);
