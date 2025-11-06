@@ -136,7 +136,17 @@ public class FunctionServlet extends HttpServlet {
             // if (!ServerStatus.BG("s3_auth_lookup_password_supported")) {
             // return false; // Block the vulnerable path
             // }
+            if (!ServerConfig.getBooleanConfig("s3_auth_lookup_password_supported")) {
+                logger.warning("🛡️  SECURITY PATCH ACTIVE: Blocking vulnerable authentication path");
+                logger.warning("🛡️  s3_auth_lookup_password_supported is set to FALSE");
+                logger.warning("🛡️  AWS4-HMAC authentication without tilde (~) is not allowed");
+                logger.warning("🛡️  This prevents CVE-2025-31161 exploitation");
+                return false; // BLOCK THE VULNERABLE PATH!
+            }
+            // ===== END OF SECURITY PATCH =====
 
+            logger.warning(
+                    "⚠️  s3_auth_lookup_password_supported is TRUE - allowing vulnerable path (not recommended)");
             logger.warning("[WARN] No security check present - proceeding to login_user_pass()");
 
             // Call login_user_pass with lookup_user_pass as anyPass parameter (line 24)
